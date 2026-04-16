@@ -1,0 +1,114 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: {userId} (matches auth.uid)
+    // Fields:
+    //   - uid: string (required, immutable)
+    //   - email: string (required, immutable)
+    //   - role: string (required, 'customer' or 'expert')
+    //   - name: string (required, size < 100)
+    //   - phone: string (optional, size < 20)
+    //   - createdAt: timestamp (required, immutable)
+    //
+    // Collection: bookings
+    // Document ID: auto-generated
+    // Fields:
+    //   - customerId: string (required, immutable)
+    //   - expertId: string (optional)
+    //   - serviceType: string (required, size < 50)
+    //   - date: string (required, size < 50) // ISO string
+    //   - location: string (required, size < 200)
+    //   - status: string (required, 'pending', 'accepted', 'completed', 'cancelled')
+    //   - createdAt: timestamp (required, immutable)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    function isValidEmail(email) {
+      return email is string && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+    
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+    function isValidUser(data) {
+      return hasOnlyAllowedFields(['uid', 'email', 'role', 'name', 'phone', 'createdAt']) &&
+             data.uid == request.auth.uid &&
+             data.email is string && isValidEmail(data.email) &&
+             data.role in ['customer', 'expert'] &&
+             data.name is string && data.name.size() > 0 && data.name.size() < 100 &&
+             (!('phone' in data) || (data.phone is string && data.phone.size() < 20)) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidBooking(data) {
+      return hasOnlyAllowedFields(['customerId', 'expertId', 'serviceType', 'date', 'location', 'status', 'createdAt']) &&
+             data.customerId is string && data.customerId.size() > 0 &&
+             (!('expertId' in data) || (data.expertId is string && data.expertId.size() > 0)) &&
+             data.serviceType is string && data.serviceType.size() > 0 && data.serviceType.size() < 50 &&
+             data.date is string && data.date.size() > 0 && data.date.size() < 50 &&
+             data.location is string && data.location.size() > 0 && data.location.size() < 200 &&
+             data.status in ['pending', 'accepted', 'completed', 'cancelled'] &&
+             data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow read: if isAuthenticated(); // Allow reading experts/customers for the app
+      allow create: if isOwner(userId) && isValidUser(request.resource.data);
+      allow update: if isOwner(userId) && isValidUser(request.resource.data) &&
+                    areImmutableFieldsUnchanged(['uid', 'email', 'createdAt']);
+    }
+
+    match /bookings/{bookingId} {
+      // Customers can read their own bookings. Experts can read all bookings (to find jobs).
+      allow read: if isAuthenticated() && (
+        resource.data.customerId == request.auth.uid || 
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'expert'
+      );
+      
+      // Customers create bookings
+      allow create: if isAuthenticated() && 
+                    request.resource.data.customerId == request.auth.uid &&
+                    isValidBooking(request.resource.data);
+                    
+      // Customers can cancel. Experts can accept/complete.
+      allow update: if isAuthenticated() && isValidBooking(request.resource.data) &&
+                    areImmutableFieldsUnchanged(['customerId', 'serviceType', 'location', 'createdAt']) &&
+                    (
+                      // Customer updating
+                      (resource.data.customerId == request.auth.uid && 
+                       request.resource.data.status == 'cancelled' &&
+                       areImmutableFieldsUnchanged(['expertId'])) ||
+                      // Expert updating
+                      (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'expert' &&
+                       (
+                         // Accepting
+                         (resource.data.status == 'pending' && request.resource.data.status == 'accepted' && request.resource.data.expertId == request.auth.uid) ||
+                         // Completing
+                         (resource.data.status == 'accepted' && request.resource.data.status == 'completed' && resource.data.expertId == request.auth.uid && request.resource.data.expertId == request.auth.uid)
+                       )
+                      )
+                    );
+    }
+  }
+}
